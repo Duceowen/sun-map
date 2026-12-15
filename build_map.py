@@ -39,12 +39,15 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 from PIL import Image, ImageFilter
 
 SDO_BROWSE = "https://sdo.gsfc.nasa.gov/assets/img/browse/"
 USER_AGENT = "sun-map-builder/1.0"
+# Requests to SDO at once. It can take 10-20 s to answer each one.
+WORKERS = 6
 
 # Products: SDO browse code -> settings.
 #   scale: arcsec per pixel of the full 4096 px image (AIA 0.6, HMI 0.504)
@@ -131,13 +134,23 @@ class Source:
     """SDO's browse archive, or a local folder laid out the same way
     (YYYY/MM/DD/<files>), for tests."""
 
-    def __init__(self, base):
+    def __init__(self, base, deadline=None):
         self.base = base
         self.local = not re.match(r"^https?://", base)
         self._lists = {}
+        # Past this time (time.time()) nothing more is fetched: the maps are
+        # built from what has arrived, and the next run picks up from there.
+        self.deadline = deadline
+
+    def late(self):
+        return self.deadline is not None and time.time() > self.deadline
 
     def _get(self, url, tries=4):
+        last = None
         for i in range(tries):
+            if self.late():
+                log(f"  out of time; not fetching {url}")
+                return None
             try:
                 req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
                 with urllib.request.urlopen(req, timeout=60) as r:
@@ -170,6 +183,14 @@ class Source:
                 names = sorted(set(n for n in p.names if NAME_RE.match(n)))
         self._lists[d] = names
         return names
+
+    def prefetch(self, days):
+        """Fetch several day listings at once (SDO can be slow to answer
+        each request, so in parallel)."""
+        todo = [d for d in days if d not in self._lists]
+        if todo:
+            with ThreadPoolExecutor(WORKERS) as ex:
+                list(ex.map(self.day, todo))
 
     def fetch(self, name):
         t, _, _ = parse_name(name)
@@ -217,19 +238,22 @@ def gather(src, cache, product, size, now, days):
         if p:
             have.setdefault(p[0].strftime("%Y%m%d"), []).append(f)
     today = now.date()
-    frames = []
-    for k in range(days, -1, -1):
-        d = today - dt.timedelta(days=k)
+    # The day listings needed: those not already in the folder, plus today
+    # and yesterday (for the newest image).
+    need = [today - dt.timedelta(days=k) for k in range(days, -1, -1)]
+    src.prefetch([d for d in need if not have.get(d.strftime("%Y%m%d"))] + [today, today - dt.timedelta(days=1)])
+    names = []
+    for d in need:
         key = d.strftime("%Y%m%d")
         noon = dt.datetime(d.year, d.month, d.day, 12, tzinfo=dt.timezone.utc)
         name = None
-        if k == 0:
+        if d == today:
             # Today: always the newest frame there is (yesterday's if today
             # has none yet), replacing any older one kept for today.
             name = pick(src.day(d), product, size, now, newest=True)
             if not name:
                 name = pick(src.day(d - dt.timedelta(days=1)), product, size, now, newest=True)
-            if name and name not in have.get(key, []) and name not in [os.path.basename(p) for _, p in frames]:
+            if name and name not in have.get(key, []) and name not in names:
                 for old in have.get(key, []):
                     os.remove(os.path.join(folder, old))
                 have[key] = []
@@ -240,19 +264,28 @@ def gather(src, cache, product, size, now, days):
         if not name:
             log(f"  {product} {key}: no image; neighbouring days fill in")
             continue
+        if parse_name(name)[0] <= now and name not in names:
+            names.append(name)
+
+    def download(name):
         path = os.path.join(folder, name)
-        if not os.path.exists(path):
-            data = src.fetch(name)
-            if not data or not valid_jpeg(data):
-                log(f"  {product} {name}: download failed; skipped")
-                continue
-            with open(path, "wb") as f:
-                f.write(data)
-            log(f"  {product} {name}: downloaded ({len(data) // 1024} KB)")
+        if os.path.exists(path):
+            return path
+        data = src.fetch(name)
+        if not data or not valid_jpeg(data):
+            log(f"  {product} {name}: download failed; skipped")
+            return None
+        with open(path, "wb") as f:
+            f.write(data)
+        log(f"  {product} {name}: downloaded ({len(data) // 1024} KB)")
+        return path
+
+    with ThreadPoolExecutor(WORKERS) as ex:
+        paths = list(ex.map(download, names))
+    frames = []
+    for name, path in zip(names, paths):
         t = parse_name(name)[0]
-        if t > now:
-            continue
-        if not any(abs((t - u).total_seconds()) < 600 for u, _ in frames):
+        if path and not any(abs((t - u).total_seconds()) < 600 for u, _ in frames):
             frames.append((t, path))
     # Forget what has rotated out of the window.
     oldest = today - dt.timedelta(days=days + 2)
@@ -553,12 +586,13 @@ def main():
     ap.add_argument("--image-size", type=int, default=2048, help="SDO image size to use")
     ap.add_argument("--width", type=int, default=4096, help="map width (height is half)")
     ap.add_argument("--now", help="ISO time to build for (default: now)")
+    ap.add_argument("--budget", type=float, default=30, help="minutes for downloading before building with what arrived")
     a = ap.parse_args()
 
     now = dt.datetime.now(dt.timezone.utc)
     if a.now:
         now = dt.datetime.fromisoformat(a.now.replace("Z", "+00:00"))
-    src = Source(a.source)
+    src = Source(a.source, deadline=time.time() + a.budget * 60)
     os.makedirs(a.out, exist_ok=True)
     t_start = time.time()
     meta_path = os.path.join(a.out, "meta.json")

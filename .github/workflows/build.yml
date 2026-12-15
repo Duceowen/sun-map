@@ -21,7 +21,7 @@ env:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -52,14 +52,26 @@ jobs:
           key: sdo-archive-${{ github.run_id }}
           restore-keys: sdo-archive-
 
+      # SDO can take 10-20 s to answer each request. After 35 minutes of
+      # downloading, the maps are built from what has arrived.
       - name: Build maps
-        run: python build_map.py --state state --cache archive --out site
+        run: python build_map.py --state state --cache archive --out site --budget 35
 
       - name: Save running maps
+        if: always() && hashFiles('state/*.npz') != ''
         uses: actions/cache/save@v4
         with:
           path: state
           key: sun-state-${{ github.run_id }}
+
+      # Downloaded images, so a first run that runs out of time does not
+      # have to fetch them again.
+      - name: Save downloaded images
+        if: always() && hashFiles('archive/**/*.jpg') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: archive
+          key: sdo-archive-${{ github.run_id }}
 
       # The site goes live in one piece when deployed, so the wallpaper never
       # sees half-written files at https://duceowen.github.io/sun-map/.
