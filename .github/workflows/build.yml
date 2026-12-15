@@ -1,0 +1,76 @@
+name: Build Sun map
+
+on:
+  schedule:
+    # Every day at 00:40 UTC.
+    - cron: "40 0 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write  # only for the keep-alive commit below
+  pages: write
+  id-token: write
+
+concurrency:
+  group: sun-map
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      # The last 27 days of SDO images, kept between runs so each run only
+      # downloads what is new (about one image a day per wavelength).
+      - name: Restore image archive
+        uses: actions/cache/restore@v4
+        with:
+          path: archive
+          key: sdo-archive-${{ github.run_id }}
+          restore-keys: sdo-archive-
+
+      - name: Build maps
+        run: python build_map.py --cache archive --out site
+
+      - name: Save image archive
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: archive
+          key: sdo-archive-${{ github.run_id }}
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+      # GitHub turns scheduled jobs off after 60 days without a commit. An
+      # empty commit every 50 days keeps this one running.
+      - name: Keep the schedule alive
+        if: github.event_name == 'schedule'
+        run: |
+          last=$(git log -1 --format=%ct)
+          if [ $(( $(date +%s) - last )) -gt $(( 50 * 86400 )) ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit --allow-empty -m "Keep the daily build scheduled"
+            git push
+          fi
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

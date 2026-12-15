@@ -1,0 +1,7 @@
+archive/
+site/maps/
+site/meta.json
+testdata/
+testcache/
+testout/
+__pycache__/

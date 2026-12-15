@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sun map</title>
+<style>
+  body { margin: 0; padding: 24px; background: #0b0b0f; color: #ddd; font: 15px/1.5 system-ui, sans-serif; }
+  h1 { font-weight: 600; margin: 0 0 4px; }
+  p { max-width: 70ch; color: #aaa; }
+  figure { margin: 24px 0; }
+  img { width: 100%; max-width: 1024px; display: block; border: 1px solid #222; }
+  figcaption { color: #999; font-size: 13px; margin-top: 6px; }
+  code { color: #e6b866; }
+</style>
+</head>
+<body>
+<h1>Sun map</h1>
+<p>A 360° map of the Sun, rebuilt every day from NASA SDO images. The side facing Earth is the newest
+image; the far side, which nothing photographs now, comes from the last 27 days of images, each turned
+forward with the Sun's differential rotation. Made for the Real-Time Earth wallpaper.</p>
+<p>Longitude runs from −180° (left) to 180°, positive to the west; 0° faces Earth at the map time.
+Data in <code>meta.json</code>. Images courtesy of NASA/SDO and the AIA and HMI science teams.</p>
+<div id="maps"></div>
+<script>
+fetch("meta.json", { cache: "no-store" }).then(r => r.json()).then(m => {
+  const el = document.getElementById("maps");
+  for (const [code, p] of Object.entries(m.products)) {
+    const f = document.createElement("figure");
+    const img = document.createElement("img");
+    img.src = p.preview;
+    img.alt = p.label + " map";
+    const c = document.createElement("figcaption");
+    c.textContent = `${p.label} · ${p.time.replace("T", " ").slice(0, 16)} UTC · ${p.images} images back to ${p.oldest.slice(0, 10)} · full size: ${p.file}`;
+    f.append(img, c);
+    el.append(f);
+  }
+}).catch(() => { document.getElementById("maps").textContent = "No map built yet."; });
+</script>
+</body>
+</html>
