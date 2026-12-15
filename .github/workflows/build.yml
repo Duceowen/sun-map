@@ -15,6 +15,9 @@ concurrency:
   group: sun-map
   cancel-in-progress: false
 
+env:
+  PYTHONUNBUFFERED: "1"  # log lines as they happen
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -29,9 +32,20 @@ jobs:
 
       - run: pip install -r requirements.txt
 
-      # The last 27 days of SDO images, kept between runs so each run only
-      # downloads what is new (about one image a day per wavelength).
-      - name: Restore image archive
+      # The running maps from the last run. Each daily run adds only the
+      # newest SDO image to them. Without them (first run, or the cache was
+      # evicted after a week without runs) the last 27 days are stitched
+      # afresh, which takes a few minutes.
+      - name: Restore running maps
+        uses: actions/cache/restore@v4
+        with:
+          path: state
+          key: sun-state-${{ github.run_id }}
+          restore-keys: sun-state-
+
+      # Images from earlier runs, if any are still cached: saves downloading
+      # them again when the month has to be stitched afresh.
+      - name: Restore downloaded images
         uses: actions/cache/restore@v4
         with:
           path: archive
@@ -39,15 +53,16 @@ jobs:
           restore-keys: sdo-archive-
 
       - name: Build maps
-        run: python build_map.py --cache archive --out site
+        run: python build_map.py --state state --cache archive --out site
 
-      - name: Save image archive
-        if: always()
+      - name: Save running maps
         uses: actions/cache/save@v4
         with:
-          path: archive
-          key: sdo-archive-${{ github.run_id }}
+          path: state
+          key: sun-state-${{ github.run_id }}
 
+      # The site goes live in one piece when deployed, so the wallpaper never
+      # sees half-written files at https://duceowen.github.io/sun-map/.
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site

@@ -36,26 +36,35 @@ slowly enough for that; the ultraviolet views change within hours to days.
 
 ## How it works
 
-`build_map.py`, for each wavelength:
+`build_map.py` keeps a running map for each wavelength in `state/`. It is stored in a frame that turns
+with the Sun's differential rotation, so features stay put in it and the stored map never has to be
+shifted or resampled from one day to the next (which would blur it a little more each day).
 
-1. Lists SDO's browse archive and keeps one 2048 px image a day for the last 27 days, plus the newest
-   image. Days already in the cache are never downloaded again; a missing day is filled by its neighbours.
+Each run, for each wavelength:
+
+1. **Daily:** downloads only the newest 2048 px SDO image (more if runs were missed).
+   **First run, or the saved maps are gone:** one image a day for the last 27 days; a missing day is filled
+   by its neighbours.
 2. Finds the disc in each image (centre and radius, checked against the size predicted for the date),
    keeps only what is inside 0.992 of the radius, divides out the centre-to-limb darkening, and scales the
    quiet Sun to 1.
-3. Projects each image onto the map, allowing for the tilt of the Sun's axis toward Earth (B0) that day,
-   with each day turned forward by the differential rotation since it was taken. Each image counts most at
-   its own centre (Gaussian, σ = 12° of longitude) and more if it is recent.
-4. Puts the newest image over the front, fully to 70° from the disc centre and eased out by 90°.
+3. Fades the running map by the time since its last image (older data counts e^(−days/7) as much), then
+   projects the new image into it, allowing for the tilt of the Sun's axis toward Earth (B0) that day. Each
+   image counts most at its own disc centre (Gaussian, σ = 12° of longitude), so the map is built from the
+   sharp, face-on middle of each day's image.
+4. Turns the running map to the newest image's time, puts that image over the front (fully to 70° from the
+   disc centre, eased out by 90°), and writes the published map.
 
-`.github/workflows/build.yml` runs it every day, keeps the image archive in the Actions cache, and
-publishes `site/` to GitHub Pages.
+A daily run takes a few seconds of processing; the first run a few minutes.
+
+`.github/workflows/build.yml` runs it every day, keeps `state/` in the Actions cache, and publishes `site/`
+to GitHub Pages, which switches to the new files all at once when the deploy finishes.
 
 ## Running it yourself
 
 ```
 pip install -r requirements.txt
-python build_map.py --cache archive --out site
+python build_map.py --state state --cache archive --out site
 python test_synthetic.py   # end-to-end test on made-up images, no downloads
 ```
 

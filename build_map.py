@@ -18,8 +18,11 @@ map. Latitude +90 is the top row. To place the map at a later time t, a
 feature at Stonyhurst longitude L now was at L - w(lat) * (t - map time)
 in the map, with w the synodic rate below (degrees per day).
 
+Daily runs add only the newest image to running maps kept in --state (see
+State below); without them, the last 27 days are stitched afresh.
+
 Usage:
-  python build_map.py --cache archive --out site
+  python build_map.py --state state --cache archive --out site
   python build_map.py --source testdata --now 2026-12-13T12:00:00Z ...
 """
 
@@ -380,13 +383,11 @@ def prepare(path, product, t):
     return {"img": flat.astype(np.float32), "cx": cx, "cy": cy, "R": R, "B0": B0, "t": t}
 
 
-def project(frame, lat, lon, now):
-    """Where each map point (Stonyhurst lat/lon at `now`) was in this image:
-    returns its longitude then (from that image's disc centre), mu (cosine
-    of the angle from the disc centre) and the image brightness there."""
-    days = (now - frame["t"]).total_seconds() / 86400.0
-    lon_i = lon - synodic_rate(lat) * days
-    lon_i = (lon_i + 180.0) % 360.0 - 180.0
+def project(frame, lat, lon_i):
+    """Where points at Stonyhurst lat/lon_i (at the image's own time) are in
+    the image: mu (cosine of the angle from the disc centre) and the image
+    brightness there (NaN where the image does not see them)."""
+    lat, lon_i = np.broadcast_arrays(lat, lon_i)
     la = np.radians(lat)
     lo = np.radians(lon_i)
     b = math.radians(frame["B0"])
@@ -398,7 +399,7 @@ def project(frame, lat, lon, now):
     ok = Z > zmin
     val = np.full(lat.shape, np.nan, np.float32)
     val[ok] = bilinear(frame["img"], frame["cx"] + frame["R"] * X[ok], frame["cy"] - frame["R"] * Y[ok])
-    return lon_i, Z, val, days
+    return Z, val
 
 
 def smoothstep(a, b, x):
@@ -406,37 +407,127 @@ def smoothstep(a, b, x):
     return t * t * (3 - 2 * t)
 
 
-def compose(frames, product, width, now):
-    """The map: the newest image across the front, the archive behind."""
+def wrap180(x):
+    return (x + 180.0) % 360.0 - 180.0
+
+
+def days_between(a, b):
+    return (b - a).total_seconds() / 86400.0
+
+
+def grid(width):
+    """Latitude (column vector) and longitude (row vector) of map pixels."""
     H = width // 2
-    lat = (90.0 - (np.arange(H, dtype=np.float32) + 0.5) * 180.0 / H)[:, None] * np.ones((1, width), np.float32)
-    lon = (-180.0 + (np.arange(width, dtype=np.float32) + 0.5) * 360.0 / width)[None, :] * np.ones((H, 1), np.float32)
-    num = np.zeros((H, width), np.float32)
-    den = np.zeros((H, width), np.float32)
-    zmin = math.sqrt(1 - DISC_MASK ** 2)
-    front = None
-    for k, (t, path) in enumerate(frames):
-        f = prepare(path, product, t)
-        lon_i, Z, val, days = project(f, lat, lon, now)
+    lat = (90.0 - (np.arange(H, dtype=np.float32) + 0.5) * 180.0 / H)[:, None]
+    lon = (-180.0 + (np.arange(width, dtype=np.float32) + 0.5) * 360.0 / width)[None, :]
+    return lat, lon
+
+
+# ------------------------------------------------------------------- state
+#
+# The running map is kept in a frame that turns with the Sun: longitude L in
+# it is Stonyhurst longitude L + w(lat) * (t - EPOCH) at time t. A feature
+# stays put in this frame as the Sun turns, so the stored sums never need
+# shifting (and never blur from being resampled day after day). Each image
+# is projected into it once; each published map is resampled from it once.
+#
+# It holds the weighted sums of the images (num) and of their weights (den).
+# Each day older data counts exp(-1/DECAY_DAYS) less, so the result is the
+# same as stitching the whole month of images afresh with those weights.
+
+EPOCH = dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc)
+DECAY_DAYS = 7.0
+
+
+class State:
+    def __init__(self, width):
+        self.width = width
+        self.num = np.zeros((width // 2, width), np.float32)
+        self.den = np.zeros((width // 2, width), np.float32)
+        self.last = None  # time of the newest image added
+        self.times = []  # times of the images added, newest last
+
+    @staticmethod
+    def load(path, width):
+        if not os.path.exists(path):
+            return None
+        try:
+            z = np.load(path)
+            if int(z["width"]) != width:
+                return None
+            s = State(width)
+            s.num = z["num"].astype(np.float32)
+            s.den = z["den"].astype(np.float32)
+            s.times = [dt.datetime.fromtimestamp(float(x), dt.timezone.utc) for x in z["times"]]
+            s.last = s.times[-1] if s.times else None
+            return s
+        except Exception as err:
+            log(f"  saved state unreadable ({err}); starting afresh")
+            return None
+
+    def save(self, path):
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        tmp = path + ".tmp.npz"
+        np.savez_compressed(tmp, width=self.width, num=self.num.astype(np.float16), den=self.den.astype(np.float16),
+                            times=np.array([t.timestamp() for t in self.times[-120:]]))
+        os.replace(tmp, path)
+
+    def add(self, frame):
+        """Fade what is stored by the time since the last image, then add
+        this image, counting most at its own disc centre."""
+        t = frame["t"]
+        if self.last is not None:
+            if t <= self.last:
+                return False
+            decay = math.exp(-days_between(self.last, t) / DECAY_DAYS)
+            self.num *= decay
+            self.den *= decay
+            # float16 storage: drop weights too small to matter.
+            self.den[self.den < 1e-6] = 0
+            self.num[self.den == 0] = 0
+        lat, lam = grid(self.width)
+        lon_i = wrap180(lam + synodic_rate(lat) * days_between(EPOCH, t))
+        Z, val = project(frame, lat, lon_i)
         ok = np.isfinite(val)
+        zmin = math.sqrt(1 - DISC_MASK ** 2)
         # Sharp middle of the image first; the rest only fills gaps.
         w = np.exp(-(lon_i / ARCHIVE_SIGMA) ** 2) + 1e-3 * np.exp(-(lon_i / 40.0) ** 2)
-        w *= smoothstep(zmin, 0.3, Z) * math.exp(-days / 20.0)
-        w = np.where(ok, w, 0).astype(np.float32)
-        num += w * np.nan_to_num(val)
-        den += w
-        if k == len(frames) - 1:
-            a = np.abs(lon_i)
-            wf = np.where(a <= FRONT_FULL, 1.0, 0.5 * (1 + np.cos(np.pi * np.clip((a - FRONT_FULL) / (FRONT_END - FRONT_FULL), 0, 1))))
-            wf = np.where(ok, wf * smoothstep(zmin, 0.2, Z), 0)
-            front = (wf.astype(np.float32), np.nan_to_num(val))
-    # Where nothing saw the Sun (the poles, long gaps): the quiet Sun.
-    eps = 1e-4
-    arch = (num + eps) / (den + eps)
-    if front is not None:
-        wf, fv = front
-        arch = wf * fv + (1 - wf) * arch
-    return arch, den
+        w = np.where(ok, w * smoothstep(zmin, 0.3, Z), 0).astype(np.float32)
+        self.num += w * np.nan_to_num(val)
+        self.den += w
+        self.last = t
+        self.times.append(t)
+        return True
+
+    def render(self, now):
+        """The stored map turned to Stonyhurst coordinates at `now`; where
+        nothing has seen the Sun (the poles, long gaps), the quiet Sun."""
+        eps = 1e-4
+        ratio = (self.num + eps) / (self.den + eps)
+        lat, lon = grid(self.width)
+        lam = wrap180(lon - synodic_rate(lat) * days_between(EPOCH, now))
+        W = self.width
+        x = (lam + 180.0) / 360.0 * W - 0.5
+        x0 = np.floor(x).astype(np.int64)
+        f = (x - x0).astype(np.float32)
+        rows = np.arange(W // 2)[:, None]
+        a = ratio[rows, x0 % W]
+        b = ratio[rows, (x0 + 1) % W]
+        return a * (1 - f) + b * f
+
+
+def front_blend(arr, frame, width, now):
+    """The newest image over the front: fully to FRONT_FULL degrees from the
+    disc centre, eased out by FRONT_END."""
+    lat, lon = grid(width)
+    lon_i = wrap180(lon - synodic_rate(lat) * days_between(frame["t"], now))
+    Z, val = project(frame, lat, lon_i)
+    ok = np.isfinite(val)
+    zmin = math.sqrt(1 - DISC_MASK ** 2)
+    a = np.abs(lon_i)
+    wf = np.where(a <= FRONT_FULL, 1.0, 0.5 * (1 + np.cos(np.pi * np.clip((a - FRONT_FULL) / (FRONT_END - FRONT_FULL), 0, 1))))
+    wf = np.where(ok, wf * smoothstep(zmin, 0.2, Z), 0).astype(np.float32)
+    return wf * np.nan_to_num(val) + (1 - wf) * arr
 
 
 def write_map(arr, product, out):
@@ -454,10 +545,11 @@ def write_map(arr, product, out):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--source", default=SDO_BROWSE, help="SDO browse URL, or a local folder for tests")
-    ap.add_argument("--cache", default="archive", help="folder kept between runs")
+    ap.add_argument("--state", default="state", help="folder kept between runs: the running maps")
+    ap.add_argument("--cache", default="archive", help="where downloaded images go")
     ap.add_argument("--out", default="site", help="folder to publish")
     ap.add_argument("--products", default=",".join(PRODUCTS))
-    ap.add_argument("--days", type=int, default=27)
+    ap.add_argument("--days", type=int, default=27, help="history to stitch when starting afresh")
     ap.add_argument("--image-size", type=int, default=2048, help="SDO image size to use")
     ap.add_argument("--width", type=int, default=4096, help="map width (height is half)")
     ap.add_argument("--now", help="ISO time to build for (default: now)")
@@ -468,6 +560,7 @@ def main():
         now = dt.datetime.fromisoformat(a.now.replace("Z", "+00:00"))
     src = Source(a.source)
     os.makedirs(a.out, exist_ok=True)
+    t_start = time.time()
     meta_path = os.path.join(a.out, "meta.json")
     meta = {
         "version": 1,
@@ -478,25 +571,58 @@ def main():
     }
     built_times = []
     for product in a.products.split(","):
+        t0 = time.time()
         log(f"{product}: {PRODUCTS[product]['label']}")
-        frames = gather(src, a.cache, product, a.image_size, now, a.days)
-        if len(frames) < 3:
-            log(f"  only {len(frames)} images; {product} not built")
+        state_path = os.path.join(a.state, f"{product}.npz")
+        state = State.load(state_path, a.width)
+        # Daily: only what is new since the last run (normally just today's
+        # newest image). First run, or the state was lost: the whole month.
+        if state is not None and state.last is not None and days_between(state.last, now) < a.days:
+            days = max(0, math.ceil(days_between(state.last, now) - 0.5))
+            log(f"  updating the saved map (newest image {state.last:%Y-%m-%d %H:%M} UTC)")
+        else:
+            state = State(a.width)
+            days = a.days
+            log(f"  no saved map: stitching the last {days} days")
+        frames = gather(src, a.cache, product, a.image_size, now, days)
+        newest = None
+        added = 0
+        for t, path in frames:
+            if state.last is not None and t <= state.last:
+                continue
+            f = prepare(path, product, t)
+            if state.add(f):
+                added += 1
+            newest = f
+        if state.last is None or len([t for t in state.times if days_between(t, now) < a.days + 1]) < 3:
+            log(f"  too few images; {product} not built")
             continue
-        t_map = frames[-1][0]
-        arr, cover = compose(frames, product, a.width, t_map)
+        if newest is None:
+            # Nothing new since last time: rebuild the front from the newest
+            # image we have, if it is still in the download folder.
+            last = os.path.join(a.cache, product, state.last.strftime("%Y%m%d_%H%M%S") + f"_{a.image_size}_{product}.jpg")
+            if os.path.exists(last):
+                newest = prepare(last, product, state.last)
+        t_map = state.last
+        arr = state.render(t_map)
+        if newest is not None:
+            arr = front_blend(arr, newest, a.width, t_map)
         write_map(arr, product, a.out)
+        del arr, newest
+        state.save(state_path)
+        recent = [t for t in state.times if days_between(t, t_map) < a.days + 1]
         built_times.append(t_map)
         meta["products"][product] = {
             "file": f"maps/{product}.jpg",
             "preview": f"maps/{product}_1024.jpg",
             "time": t_map.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "quiet": round(PRODUCTS[product]["quiet"] / 255, 4),
-            "images": len(frames),
-            "oldest": frames[0][0].strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "images": len(recent),
+            "oldest": recent[0].strftime("%Y-%m-%dT%H:%M:%SZ"),
             "label": PRODUCTS[product]["label"],
         }
-        log(f"  map built from {len(frames)} images, time {t_map:%Y-%m-%d %H:%M} UTC")
+        log(f"  added {added} image(s); map time {t_map:%Y-%m-%d %H:%M} UTC; {time.time() - t0:.1f} s")
+        del state
     if not meta["products"]:
         log("nothing built")
         return 1
@@ -507,6 +633,7 @@ def main():
     page = os.path.join(os.path.dirname(os.path.abspath(__file__)), "site", "index.html")
     if os.path.exists(page) and os.path.abspath(a.out) != os.path.dirname(page):
         shutil.copy(page, os.path.join(a.out, "index.html"))
+    log(f"done in {time.time() - t_start:.1f} s")
     return 0
 
 

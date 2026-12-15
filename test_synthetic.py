@@ -103,11 +103,25 @@ def main():
         for p in products:
             render(t, p).save(os.path.join(folder, f"{t:%Y%m%d_%H%M%S}_{SIZE}_{p}.jpg"), quality=92)
     print("test images written", flush=True)
-    r = subprocess.run([sys.executable, "-I", os.path.join(HERE, "build_map.py"), "--source", SRC, "--cache", CACHE,
-                        "--out", OUT, "--products", ",".join(products), "--width", str(WIDTH),
-                        "--now", NOW.isoformat()], cwd=HERE)
-    if r.returncode:
-        sys.exit("build failed")
+    state = os.path.join(HERE, "teststate")
+    shutil.rmtree(state, ignore_errors=True)
+
+    def build(when, label):
+        import time
+        t0 = time.time()
+        r = subprocess.run([sys.executable, "-I", os.path.join(HERE, "build_map.py"), "--source", SRC, "--cache", CACHE,
+                            "--state", state, "--out", OUT, "--products", ",".join(products), "--width", str(WIDTH),
+                            "--now", when.isoformat()], cwd=HERE, capture_output=True, text=True)
+        print(f"--- {label}: {time.time() - t0:.1f} s")
+        print("\n".join(l for l in r.stdout.splitlines() if "B0" not in l and "downloaded" not in l))
+        if r.returncode:
+            print(r.stderr)
+            sys.exit("build failed")
+
+    # First run (no saved map): the whole month, as of a day earlier. Then
+    # a daily run, which should add only today's image.
+    build(NOW - dt.timedelta(days=1), "first run")
+    build(NOW, "daily run")
     H = WIDTH // 2
     lat = (90.0 - (np.arange(H) + 0.5) * 180.0 / H)[:, None] * np.ones((1, WIDTH))
     lon = (-180.0 + (np.arange(WIDTH) + 0.5) * 360.0 / WIDTH)[None, :] * np.ones((H, 1))

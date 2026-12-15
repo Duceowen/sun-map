@@ -1,4 +1,8 @@
 archive/
+state/
+teststate/
+ts4k/
+to4k/
 site/maps/
 site/meta.json
 testdata/
